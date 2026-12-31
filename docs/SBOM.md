@@ -10,7 +10,7 @@ Optional extras:
 - `backend/requirements-sentry.txt`: sentry-sdk >=2.0,<3.
 
 ## Frontend (`frontend/package-lock.json`)
-React 18.3.x, MapLibre GL, Mapbox draw, Vite 6, Vitest 5, jsdom 31, TypeScript 5.7.
+React 18.3.x, MapLibre GL 5.24.1+ (security-patched), Mapbox draw, Vite 6, Vitest 5, jsdom 31, TypeScript 5.7.
 
 ## Recommended scans
 - Backend: `pip-audit -r requirements.txt` and an SBOM tool (`syft`/Trivy) in CI.

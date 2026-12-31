@@ -103,7 +103,7 @@
 | G97 | Release checklist | Add release/version/rollback checklist | Checklist used for release | partial (checklist added; not executed as a release) |
 | G98 | Dependency/SBOM | Add dependency lock/scan/SBOM notes | Lock/scan documented/executed | partial (SBOM notes; no lock/scan run) |
 | G99 | Incident runbook | Add incident/response and logging runbook | Runbook documented | done |
-| G100 | Final audit | Run final acceptance audit with commands/results | All achievable goals verified; external limits listed | done (66 passed/1 skipped; frontend 2/2 + build; browser login/settings E2E; external limits listed) |
+| G100 | Final audit | Run final acceptance audit with commands/results | All achievable goals verified; external limits listed | done (66 passed/1 skipped; frontend 2/2 + build + npm audit 0; clean clone tests; browser login/settings/export E2E; backup verify/dry-run; Docker/CI configured, Docker daemon unavailable locally) |
 
 ## Progress
 
