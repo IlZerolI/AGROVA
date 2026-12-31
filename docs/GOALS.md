@@ -39,7 +39,7 @@
 | G33 | Migration dry-run | Add migration plan/dry-run command | Plan lists changes without applying | done |
 | G34 | Version guard | Refuse/downgrade/incompatible schema versions clearly | Old/new version behavior tested | done |
 | G35 | Container | Add non-root Dockerfile and healthcheck | Image builds/runs; healthcheck passes | done (CI builds image and smoke container passes; non-root/healthcheck configured) |
-| G36 | Compose | Add docker-compose with API/postgres/volumes | Compose config valid; startup documented | partial (compose added; not validated/started) |
+| G36 | Compose | Add docker-compose with API/postgres/volumes | Compose config valid; startup documented | partial (compose config validated by CI; full stack startup not tested) |
 | G37 | CI | Add GitHub Actions for backend tests/frontend build | Workflow runs tests/build on push | done (CI green; backend/frontend/docker jobs all pass) |
 | G38 | Deploy examples | Add nginx/systemd/backup cron examples | Examples match current env/CLI | done |
 | G39 | Startup validation | Validate production settings and fail with clear errors | Invalid production config exits non-zero | done |

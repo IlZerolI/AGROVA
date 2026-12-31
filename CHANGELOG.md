@@ -17,7 +17,7 @@ All notable changes to AGROVA are documented here. Format follows Keep a Changel
 
 ### Verified
 - Backend: 66 passed, 1 skipped (missing optional rasterio branch) in the default environment.
-- Frontend: 2/2 Vitest, `tsc --noEmit`, production build.
+- Frontend: 3/3 Vitest, `tsc --noEmit`, production build.
 - Browser E2E: login, dashboard, Sync & data/settings, account export/audit controls.
 - CLI: backup create, verify, restore dry-run; `/api/ready`, `/api/metrics`, `/api/provider-status`.
 
