@@ -1,0 +1,5 @@
+# Optional PostgreSQL driver. Install separately for PostgreSQL deployments:
+#   pip install -r requirements-postgres.txt
+# This is not installed by the default SQLite requirements so the default
+# environment stays dependency-light.
+psycopg[binary]>=3.2,<4

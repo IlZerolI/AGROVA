@@ -1,0 +1,28 @@
+services:
+  agrova:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      AGROVA_ENV: ${AGROVA_ENV:-production}
+      AGROVA_DATA_DIR: /data
+      AGROVA_SEED_DEMO: ${AGROVA_SEED_DEMO:-0}
+      AGROVA_REQUIRE_EMAIL_VERIFICATION: ${AGROVA_REQUIRE_EMAIL_VERIFICATION:-1}
+      AGROVA_CORS_ORIGINS: ${AGROVA_CORS_ORIGINS:-https://agrova.example.com}
+      AGROVA_SMTP_HOST: ${AGROVA_SMTP_HOST:?set AGROVA_SMTP_HOST}
+      AGROVA_SMTP_PORT: ${AGROVA_SMTP_PORT:-587}
+      AGROVA_SMTP_USER: ${AGROVA_SMTP_USER:-}
+      AGROVA_SMTP_PASSWORD: ${AGROVA_SMTP_PASSWORD:-}
+      AGROVA_SMTP_FROM: ${AGROVA_SMTP_FROM:-no-reply@agrova.example.com}
+      AGROVA_APP_URL: ${AGROVA_APP_URL:-https://agrova.example.com}
+    volumes:
+      - agrova-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  agrova-data:

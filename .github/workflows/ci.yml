@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend
+        working-directory: backend
+        run: pip install -r requirements.txt pytest
+      - name: Backend tests
+        working-directory: backend
+        run: python -m pytest tests -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Frontend tests
+        working-directory: frontend
+        run: npm ci && npm test
+      - name: Frontend build
+        working-directory: frontend
+        run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose
+        run: AGROVA_SMTP_HOST=smtp.example.com docker compose config
+      - name: Build image
+        run: docker build -t agrova:ci .
+      - name: Smoke container
+        run: |
+          set -euo pipefail
+          docker run -d --name agrova-smoke -p 8006:8000 \
+            -e AGROVA_ENV=production \
+            -e AGROVA_SEED_DEMO=0 \
+            -e AGROVA_CORS_ORIGINS=https://agrova.example.com \
+            -e AGROVA_APP_URL=https://agrova.example.com \
+            -e AGROVA_SMTP_HOST=smtp.example.com \
+            -e AGROVA_REQUIRE_EMAIL_VERIFICATION=0 \
+            agrova:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8006/api/health >/tmp/agrova-health.json; then
+              cat /tmp/agrova-health.json
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs agrova-smoke
+          exit 1
+      - name: Container logs
+        if: always()
+        run: docker logs agrova-smoke || true
+      - name: Cleanup
+        if: always()
+        run: docker rm -f agrova-smoke || true

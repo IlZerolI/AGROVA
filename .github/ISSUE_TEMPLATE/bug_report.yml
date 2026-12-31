@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a reproducible problem in AGROVA
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Do not include real credentials, private keys, user data, or production backups. Redact logs/secrets.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: AGROVA version, commit SHA, or Docker image tag
+    validations: { required: true }
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Run mode
+      options:
+        - Local development
+        - Docker
+        - Systemd/VM
+        - Other
+    validations: { required: true }
+  - type: input
+    id: os
+    attributes:
+      label: OS / runtime
+      description: e.g. Windows 11, Python 3.13, Node 24, SQLite/PostgreSQL
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps, commands, or API calls
+      render: bash
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations: { required: true }
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include status codes/error codes if relevant; redact secrets.
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / request ID
+      description: Optional; redact credentials and personal data.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-flight
+      options:
+        - label: I confirmed this is not a security vulnerability (use private reporting for those).
+          required: true
