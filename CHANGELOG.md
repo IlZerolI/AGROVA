@@ -2,7 +2,24 @@
 
 All notable changes to AGROVA are documented here. Format follows Keep a Changelog; versioning aims for SemVer.
 
-## [2.0.0] — 2026-12-30
+## [Unreleased]
+
+### Added
+- Pagination (`limit`/`offset`) on farms, fields, cycles, soil, irrigation, recommendation runs, reports, scenes and activities.
+- Idempotent sync/push with scoped `IdempotencyKey` records and 409 on key reuse.
+- Background jobs for field reports, field analytics/quality and satellite search, with status/result/error and a new `satellite_search` job type that stores up to 10 scene metadata records.
+- List/join indexes added by a schema-v6 migration, plus a migration index test.
+- MFA recovery codes (10 hashed single-use codes), audit integrity endpoint/request IDs, provider call/retry/failure counters, backup full/encrypted/offsite paths, retention pruning, and a frontend Operations panel with alert evaluation, jobs, notifications and field comparison.
+- Background Sync (`agrova-sync`) to flush the offline queue after reconnect, with a frontend test for registration.
+
+### Verified
+- Backend: 86 passed, 1 skipped.
+- Frontend: 4/4 Vitest, `tsc --noEmit`, production build, `npm audit` 0 vulnerabilities.
+- Clean clone and Docker/CI evidence to be recorded in the final commit.
+
+### Known limits / not yet complete
+- Live PostgreSQL, SMTP relay, Sentry ingestion, local Docker compose startup, mobile/accessibility audits, STAC stale fallback, scheduled cron ingestion, load/soak baselines, and i18n translations remain unverified or partial; see `docs/GOALS.md` rows.
+- Default backups are database-only and unencrypted; full/encrypted/offsite backups are opt-in. Do not treat this as a public-production release without completing the release checklist and external-service tests.
 
 ### Added
 - Real Sentinel-2 L2A search/processing through Earth Search with SCL masking and field-window indices.
