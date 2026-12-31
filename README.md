@@ -64,6 +64,8 @@ keeping `backend/app` and `backend/requirements.txt` in the build context.
 - CI runs backend tests, frontend tests/build, Compose validation, Docker build,
   and a container smoke test. Add a GitHub remote and push; do not upload a zip
   containing `data/`, `node_modules/`, or `dist/` if you want a clean repo.
+- `.github/dependabot.yml` keeps pip/npm/Actions dependencies current. After the
+  MapLibre GL security update, `npm audit` reports 0 vulnerabilities.
 - See `docs/GOALS.md` for the 100-goal status and known gaps.
 
 Environment variables (see `backend/app/config.py`):
