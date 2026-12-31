@@ -58,7 +58,7 @@ Useful environment variables: `AGROVA_DATA_DIR`, `AGROVA_DATABASE_URL`, `AGROVA_
 | `/api/health` with schema/provider status | Done |
 | Multi-worker shared rate limit | Done via DB table; memory fallback under DB outage |
 | Scheduled automatic backups | Done via background scheduler (`run`/`prune`/`verify` for cron) |
-| Docker image / compose / CI | Added (`Dockerfile`, `docker-compose.yml`, GitHub Actions); build/test not run in this workspace |
+| Docker image / compose / CI | CI green: image builds and container smoke passes; compose validates locally (not started) |
 | Tested PostgreSQL path | Not implemented (SQLite verified; extra driver/docs added) |
 
 ## 3. Reverse proxy / TLS
@@ -196,7 +196,7 @@ configuration but `/api/ready` is the deeper probe.
   GeoTIFF variant still needs a device/provider pilot.
 - TOTP/email/Sentry were exercised in tests/config, but a real SMTP relay and Sentry
   ingestion were not. PostgreSQL-specific migration/restore paths remain untested.
-- Docker/compose/CI files are added but not built/executed in this workspace.
+- Docker/compose/CI files are built and smoke-tested by GitHub Actions; the full compose stack was not started locally.
 - Default backups remain database-only and unencrypted; full-data/encrypted backup,
   restore dry-run verification of every uploaded file, and automatic preview/cache
   retention are not implemented. MFA recovery codes, per-session listing and

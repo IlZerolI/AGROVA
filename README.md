@@ -49,11 +49,11 @@ Open <http://127.0.0.1:8000>. Demo login: `demo` / `agrova-demo-2026`
 API with `/data` on a volume; `docker-compose.yml` shows a production-shaped
 example (set SMTP/CORS/app URL/env). `docs/DEPLOYMENT.md` has the production
 checklist and `.github/workflows/ci.yml` runs backend tests + frontend tests/build,
-plus a Docker build and container smoke job. The container/image has not been
-built/executed in this workspace (Docker CLI/daemon is unavailable here), so
-treat the Docker path as configured until CI or a local Docker daemon completes
-it. The `.dockerignore` deliberately excludes generated data/secrets while
-keeping `backend/app` and `backend/requirements.txt` in the build context.
+plus a Docker build and container smoke job; CI is green. The container has been
+built and smoke-tested by GitHub Actions, though the local Docker daemon is
+unavailable here, so there is no additional local build. The `.dockerignore`
+deliberately excludes generated data/secrets while keeping `backend/app` and
+`backend/requirements.txt` in the build context.
 
 ## Repository / GitHub
 - `.gitignore` excludes `data/`, `secret.key`, databases, logs, `.env`,
@@ -176,7 +176,9 @@ Environment variables (see `backend/app/config.py`):
 - Container/deployment: `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`,
   `deploy/nginx.conf`, `deploy/agrova.service`, `scripts/load_smoke.py`, optional
   PostgreSQL/Sentry requirement extras, and security/restore/privacy/provider/incident/
-  test/release/SBOM docs. These are configured but not built/executed here.
+  test/release/SBOM docs. These are CI-backed (CI builds/smokes the Docker image and
+  runs the tests); local Docker daemon unavailable, and the full compose stack was
+  not started locally.
 
 ## Architecture
 

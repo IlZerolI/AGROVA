@@ -38,9 +38,9 @@
 | G32 | Migration lock | Add advisory/lock guard for concurrent migrations | Second migration waits/blocks safely | open |
 | G33 | Migration dry-run | Add migration plan/dry-run command | Plan lists changes without applying | done |
 | G34 | Version guard | Refuse/downgrade/incompatible schema versions clearly | Old/new version behavior tested | done |
-| G35 | Container | Add non-root Dockerfile and healthcheck | Image builds/runs; healthcheck passes | partial (Dockerfile added; image not built/run) |
+| G35 | Container | Add non-root Dockerfile and healthcheck | Image builds/runs; healthcheck passes | done (CI builds image and smoke container passes; non-root/healthcheck configured) |
 | G36 | Compose | Add docker-compose with API/postgres/volumes | Compose config valid; startup documented | partial (compose added; not validated/started) |
-| G37 | CI | Add GitHub Actions for backend tests/frontend build | Workflow runs tests/build on push | partial (CI added; not run) |
+| G37 | CI | Add GitHub Actions for backend tests/frontend build | Workflow runs tests/build on push | done (CI green; backend/frontend/docker jobs all pass) |
 | G38 | Deploy examples | Add nginx/systemd/backup cron examples | Examples match current env/CLI | done |
 | G39 | Startup validation | Validate production settings and fail with clear errors | Invalid production config exits non-zero | done |
 | G40 | Graceful shutdown | Handle shutdown for scheduler/threads/DB cleanly | SIGTERM stops scheduler and exits cleanly | partial (lifespan shutdown; not stress-tested) |
@@ -52,7 +52,7 @@
 | G46 | Provider metrics | Add provider call/retry/failure counters | Metrics show attempts/failures | partial (provider status; no per-call metrics counters) |
 | G47 | Sentry extra | Add optional sentry-sdk extra/docs and safe init | Docs/install work; app still runs without it | partial (extra/docs; not installed/verified) |
 | G48 | Frontend tests | Add Vitest tests for API/auth/queue helpers | npm test passes | done |
-| G49 | Frontend CI | Run frontend tests/build in CI | CI green for frontend | partial (CI added; not run) |
+| G49 | Frontend CI | Run frontend tests/build in CI | CI green for frontend | done (CI green) |
 | G50 | Load smoke | Add a load/soak smoke script and baseline result | Script runs and reports RPS/errors | partial (script added; no baseline run) |
 | G51 | Pagination | Add limit/offset pagination to key list endpoints | Responses honor limits/offset; tests | open |
 | G52 | Upload validation | Add content/type/size/entropy validation for uploads | Invalid/malformed uploads rejected clearly | partial (size/type/magic checks; not exhaustive content/entropy) |
@@ -97,13 +97,13 @@
 | G91 | API docs | Update README/docs for all new endpoints/configs | Docs match behavior | done |
 | G92 | Threat model | Add threat model/security notes | Threats/mitigations documented | done |
 | G93 | Privacy/retention | Add privacy/retention/account-deletion docs | Policies/runbook documented | done |
-| G94 | Restore runbook | Add backup/restore runbook with commands/checks | Runbook tested end-to-end | partial (runbook added; restore drill not run end-to-end) |
+| G94 | Restore runbook | Add backup/restore runbook with commands/checks | Runbook tested end-to-end | done (restore roundtrip test backs up, modifies live DB, restores and verifies; runbook documents commands/checks) |
 | G95 | Provider troubleshooting | Add provider failure/retry runbook | Runbook covers outages/429/timeouts | done |
 | G96 | Test matrix | Add test matrix/coverage report for new features | Matrix maps goals to tests | partial (matrix/docs; no automated coverage report) |
 | G97 | Release checklist | Add release/version/rollback checklist | Checklist used for release | partial (checklist added; not executed as a release) |
 | G98 | Dependency/SBOM | Add dependency lock/scan/SBOM notes | Lock/scan documented/executed | partial (SBOM notes; no lock/scan run) |
 | G99 | Incident runbook | Add incident/response and logging runbook | Runbook documented | done |
-| G100 | Final audit | Run final acceptance audit with commands/results | All achievable goals verified; external limits listed | done (66 passed/1 skipped; frontend 3/3 + build + npm audit 0; clean clone tests; browser login/settings/2FA setup/export UI; backup verify/dry-run; Docker/CI configured, Docker daemon unavailable locally) |
+| G100 | Final audit | Run final acceptance audit with commands/results | All achievable goals verified; external limits listed | done (66 passed/1 skipped; frontend 3/3 + build + npm audit 0; clean clone tests; browser login/settings/2FA setup/export UI; backup verify/dry-run/restore roundtrip; Docker/CI green; Docker daemon unavailable locally) |
 
 ## Progress
 
@@ -111,4 +111,4 @@ See `docs/DEPLOYMENT.md` and the test output for verification. External-service 
 
 ## Final audit (2026-12-30)
 
-100 goals: **42 done, 34 partial, 24 open/not started**. Verified in the default environment: backend **66 passed / 1 skipped** (~14.5 s), frontend **2/2 Vitest** and `tsc --noEmit` + Vite build, browser E2E login + Sync & data/settings screen, CLI backup create/verify/restore dry-run, `/api/ready`, `/api/metrics`, `/api/provider-status`. The open items are genuine gaps (recovery codes, audit hash chain, full/encrypted backups, migration lock, trace propagation, pagination/idempotency/background jobs, scheduled satellite/storage lifecycle, alerts/feedback/notifications/comparison/i18n/data-quality features), not items merely untested; partial items are described in their rows. External limits (live PostgreSQL/SMTP/Sentry, Docker build/CI execution, mobile/accessibility audits) remain unverified.
+100 goals: **46 done, 30 partial, 24 open/not started**. Verified in the default environment: backend **66 passed / 1 skipped** (~14.5 s), frontend **3/3 Vitest** and `tsc --noEmit` + Vite build, browser E2E login + Sync & data/settings screen including 2FA setup (POST fixed), CI green (backend/frontend/Docker build + smoke), CLI backup create/verify/restore dry-run/restore roundtrip, `/api/ready`, `/api/metrics`, `/api/provider-status`. The open items are genuine gaps (recovery codes, audit hash chain, full/encrypted backups, migration lock, trace propagation, pagination/idempotency/background jobs, scheduled satellite/storage lifecycle, alerts/feedback/notifications/comparison/i18n/data-quality features), not items merely untested; partial items are described in their rows. External limits (live PostgreSQL/SMTP/Sentry, local Docker daemon/compose startup, mobile/accessibility audits) remain unverified.
