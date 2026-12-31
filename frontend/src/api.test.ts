@@ -4,6 +4,7 @@ import {
   clearQueue,
   mutateOrQueue,
   pendingChanges,
+  queueChange,
   type QueuedChange,
 } from "./api";
 
@@ -63,5 +64,17 @@ describe("offline mutation queue", () => {
       "/api/auth/2fa/setup",
       expect.objectContaining({ method: "POST" }),
     );
+  });
+
+  it("registers a background sync when a change is queued", async () => {
+    const register = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: { ready: Promise.resolve({ sync: { register } }) },
+    });
+    queueChange(change);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(register).toHaveBeenCalledWith("agrova-sync");
   });
 });

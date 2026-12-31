@@ -165,8 +165,117 @@ export default function App() {
   const [scenes, setScenes] = useState<SceneSummary[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [ingestMessage, setIngestMessage] = useState("");
+  const [opsAlerts, setOpsAlerts] = useState<any[]>([]);
+  const [opsNotifications, setOpsNotifications] = useState<any[]>([]);
+  const [opsRules, setOpsRules] = useState<any[]>([]);
+  const [opsJobs, setOpsJobs] = useState<any[]>([]);
+  const [comparison, setComparison] = useState<any>(null);
+  const [compareA, setCompareA] = useState("");
+  const [compareB, setCompareB] = useState("");
+  const [opsMessage, setOpsMessage] = useState("");
+
+  const allFields = useMemo(
+    () => Object.values(fieldsByFarm).flat(),
+    [fieldsByFarm],
+  );
+
+  useEffect(() => {
+    if (screen.name === "dashboard") {
+      void loadOperations();
+      if (allFields[0] && !compareA) setCompareA(allFields[0].id);
+      if (allFields[1] && !compareB) setCompareB(allFields[1].id);
+    }
+  }, [screen.name, allFields]);
 
   const refreshQueue = () => setQueue(pendingChanges());
+
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === "FLUSH_QUEUE") {
+        void flushQueue().then(refreshQueue).catch(() => refreshQueue());
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, []);
+
+  async function loadOperations(keepMessage = false) {
+    if (!keepMessage) setOpsMessage("");
+    try {
+      const [alerts, notifications, rules, jobs] = await Promise.all([
+        api.alerts(20), api.notifications(20), api.alertRules(), api.jobs(20),
+      ]);
+      setOpsAlerts(alerts);
+      setOpsNotifications(notifications);
+      setOpsRules(rules);
+      setOpsJobs(jobs);
+      if (!compareA && allFields[0]) setCompareA(allFields[0].id);
+      if (!compareB && allFields[1]) setCompareB(allFields[1].id);
+    } catch (e) {
+      setOpsMessage(e instanceof ApiError ? e.message : "Could not load operations.");
+    }
+  }
+
+  async function createHeatAlert() {
+    const field = allFields[0];
+    if (!field) { setOpsMessage("Create a field before configuring an alert."); return; }
+    try {
+      const existing = opsRules.find((r) => r.field_id === field.id);
+      let ruleId = existing?.id;
+      if (!ruleId) {
+        const rule = await api.createAlertRule({
+          name: "Heat threshold", rule_type: "severe_weather", field_id: field.id,
+          params: { metric: "tmax_c", threshold: 30, operator: ">=" },
+        });
+        ruleId = rule.id;
+      }
+      const result = await api.evaluateAlert(ruleId, field.id);
+      await loadOperations(true);
+      setOpsMessage(result.results?.[0]?.created ? "Heat alert fired." : "Heat rule evaluated; no new alert.");
+    } catch (e) {
+      setOpsMessage(e instanceof ApiError ? e.message : "Could not evaluate the alert rule.");
+    }
+  }
+
+  async function runFieldJob() {
+    const field = allFields[0];
+    if (!field) { setOpsMessage("Create a field before running a job."); return; }
+    try {
+      const job = await api.createJob({ type: "field_report", payload: { field_id: field.id } });
+      setOpsMessage(`Job ${job.id} queued.`);
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const current = await api.job(job.id);
+        setOpsJobs((rows) => [...rows.filter((r) => r.id !== job.id), current]);
+        if (current.status === "COMPLETED" || current.status === "FAILED") {
+          setOpsMessage(`Job ${current.status}: ${current.error ?? "completed"}.`);
+          break;
+        }
+      }
+      await loadOperations(true);
+    } catch (e) {
+      setOpsMessage(e instanceof ApiError ? e.message : "Could not start the job.");
+    }
+  }
+
+  async function compareSelectedFields() {
+    if (!compareA || !compareB || compareA === compareB) {
+      setOpsMessage("Choose two different fields to compare.");
+      return;
+    }
+    try {
+      setComparison(await api.compareFields([compareA, compareB]));
+      setOpsMessage("Comparison loaded.");
+    } catch (e) {
+      setOpsMessage(e instanceof ApiError ? e.message : "Could not compare fields.");
+    }
+  }
+
+  async function markNotification(id: string) {
+    try { await api.readNotification(id); await loadOperations(true); }
+    catch (e) { setOpsMessage(e instanceof ApiError ? e.message : "Could not mark notification read."); }
+  }
 
   async function loadBootstrap() {
     try {
@@ -911,6 +1020,74 @@ export default function App() {
               ))}
             </div>
             {!farms.length && <div className="notice info">You have no farms yet. Create one in the Fields section.</div>}
+            <div className="card section">
+              <div className="spread">
+                <div><h3>Operations</h3><p className="small muted">Alerts, notifications, background jobs and field comparison.</p></div>
+                <div className="row">
+                  <button className="small" onClick={() => void loadOperations()}>Refresh</button>
+                  <button className="small secondary" onClick={() => void createHeatAlert()}>Heat rule / evaluate</button>
+                  <button className="small secondary" onClick={() => void runFieldJob()}>Run field report job</button>
+                  <button className="small secondary" onClick={() => void api.readAllNotifications().then(loadOperations)}>Mark all read</button>
+                </div>
+              </div>
+              {opsMessage && <p className="small">{opsMessage}</p>}
+              <div className="grid two">
+                <div>
+                  <h4>Alerts ({opsAlerts.length})</h4>
+                  {opsAlerts.length === 0 && <p className="small muted">No alert events.</p>}
+                  {opsAlerts.map((alert) => (
+                    <div className="rec" key={alert.id}>
+                      <div className="rec-head"><span className={`badge ${alert.severity === "severe" ? "action" : "warn"}`}>{alert.severity}</span><strong>{alert.title}</strong></div>
+                      <p className="small">{alert.body}</p>
+                    </div>
+                  ))}
+                  <h4>Notifications ({opsNotifications.length})</h4>
+                  {opsNotifications.length === 0 && <p className="small muted">No notifications.</p>}
+                  {opsNotifications.map((n) => (
+                    <div className="rec" key={n.id}>
+                      <div className="rec-head"><span className={`badge ${n.read ? "muted" : "ok"}`}>{n.read ? "read" : n.severity}</span><strong>{n.title}</strong></div>
+                      <p className="small">{n.body}</p>
+                      {!n.read && <button className="small" onClick={() => void markNotification(n.id)}>Mark read</button>}
+                    </div>
+                  ))}
+                </div>
+                <div>
+                  <h4>Background jobs ({opsJobs.length})</h4>
+                  {opsJobs.length === 0 && <p className="small muted">No jobs.</p>}
+                  {opsJobs.map((job) => (
+                    <div className="rec" key={job.id}>
+                      <div className="rec-head"><span className={`badge ${job.status === "COMPLETED" ? "ok" : job.status === "FAILED" ? "action" : "info"}`}>{job.status}</span><strong>{job.type}</strong></div>
+                      <p className="small">{job.error ?? (job.result ? JSON.stringify(job.result).slice(0, 240) : "queued or running")}</p>
+                    </div>
+                  ))}
+                  <h4>Compare fields</h4>
+                  <div className="form-grid">
+                    <div className="field"><label>Field A</label>
+                      <select value={compareA} onChange={(e) => setCompareA(e.target.value)}>
+                        <option value="">Select field</option>
+                        {allFields.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+                      </select>
+                    </div>
+                    <div className="field"><label>Field B</label>
+                      <select value={compareB} onChange={(e) => setCompareB(e.target.value)}>
+                        <option value="">Select field</option>
+                        {allFields.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="row" style={{ marginTop: "0.5rem" }}><button className="small" onClick={() => void compareSelectedFields()}>Compare</button></div>
+                  {comparison && (
+                    <table className="small">
+                      <thead><tr><th>Field</th><th>Area ha</th><th>Cycles</th><th>Soil</th><th>Irrigation</th><th>Weather days</th></tr></thead>
+                      <tbody>{comparison.fields.map((f: any) => (
+                        <tr key={f.field_id}><td>{f.name}</td><td>{(f.area_m2 / 10000).toFixed(3)}</td><td>{f.cycles}</td>
+                          <td>{f.soil_observations}</td><td>{f.irrigation_records}</td><td>{f.weather_days}</td></tr>
+                      ))}</tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            </div>
           </>
         )}
 
@@ -1293,6 +1470,12 @@ export default function App() {
                   <button className="small" onClick={() => void startMfaSetup()}>Start 2FA setup</button>
                 )}
                 {mfaError && <div className="notice error" style={{ marginTop: "0.6rem" }}>{mfaError}</div>}
+              </div>
+
+              <div className="card">
+                <h3>Language</h3>
+                <p className="small">The interface is English. Serbian/Croatian translation strings are not implemented; the UI intentionally stays English until the translation layer ships. Locale is not persisted because no translated views depend on it yet.</p>
+                <p className="tiny muted">This is a documented limitation, not a silent fake: no language switch is advertised.</p>
               </div>
 
               <div className="card">

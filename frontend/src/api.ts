@@ -256,6 +256,34 @@ export const api = {
   audit: (limit = 100) => request<any[]>(`/api/audit?limit=${limit}`),
   exportAudit: (format: "json" | "csv", limit = 500) =>
     request<any>(`/api/audit/export?format=${format}&limit=${limit}`),
+  alertRules: () => request<any[]>("/api/alert-rules"),
+  createAlertRule: (payload: Record<string, unknown>) =>
+    request<any>("/api/alert-rules", { method: "POST", body: JSON.stringify(payload) }),
+  evaluateAlert: (ruleId: string, fieldId?: string) =>
+    request<any>(`/api/alert-rules/${ruleId}/evaluate${fieldId ? `?field_id=${fieldId}` : ""}`, { method: "POST" }),
+  alerts: (limit = 100) => request<any[]>(`/api/alerts?limit=${limit}`),
+  feedback: (fieldId?: string) => request<any[]>(`/api/recommendations/feedback${fieldId ? `?field_id=${fieldId}` : ""}`),
+  addFeedback: (payload: Record<string, unknown>) =>
+    request<any>("/api/recommendations/feedback", { method: "POST", body: JSON.stringify(payload) }),
+  notifications: (limit = 100) => request<any[]>(`/api/notifications?limit=${limit}`),
+  readNotification: (notificationId: string) =>
+    request<any>(`/api/notifications/${notificationId}/read`, { method: "POST" }),
+  readAllNotifications: () => request<any>("/api/notifications/read-all", { method: "POST" }),
+  jobs: (limit = 50) => request<any[]>(`/api/jobs?limit=${limit}`),
+  createJob: (payload: Record<string, unknown>) =>
+    request<any>("/api/jobs", { method: "POST", body: JSON.stringify(payload) }),
+  job: (jobId: string) => request<any>(`/api/jobs/${jobId}`),
+  compareFields: (fieldIds: string[]) =>
+    request<any>("/api/fields/compare", { method: "POST", body: JSON.stringify({ field_ids: fieldIds }) }),
+  compareCycles: (cycleIds: string[]) =>
+    request<any>("/api/cycles/compare", { method: "POST", body: JSON.stringify({ cycle_ids: cycleIds }) }),
+  fieldQuality: (fieldId: string) => request<any>(`/api/fields/${fieldId}/quality`),
+  reportRevisions: (fieldId: string, reportId: string) =>
+    request<any[]>(`/api/fields/${fieldId}/reports/${reportId}/revisions`),
+  addReportRevision: (fieldId: string, reportId: string, payload: Record<string, unknown>) =>
+    request<any>(`/api/fields/${fieldId}/reports/${reportId}/revisions`, { method: "POST", body: JSON.stringify({ payload }) }),
+  revisionDiff: (fieldId: string, reportId: string, fromVersion: number, toVersion: number) =>
+    request<any>(`/api/fields/${fieldId}/reports/${reportId}/revisions/diff?from_version=${fromVersion}&to_version=${toVersion}`),
   accountExport: (password: string) =>
     request<any>("/api/account/export", { method: "POST", body: JSON.stringify({ password }) }),
   accountDelete: (password: string, confirm: string) =>
@@ -295,6 +323,11 @@ export function queueChange(change: QueuedChange): void {
   const q = JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
   q.push(change);
   localStorage.setItem(QUEUE_KEY, JSON.stringify(q));
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.ready
+      .then((registration) => (registration as unknown as { sync?: { register(tag: string): Promise<void> } }).sync?.register("agrova-sync"))
+      .catch(() => { /* Background Sync is a progressive enhancement. */ });
+  }
 }
 
 export function pendingChanges(): QueuedChange[] {

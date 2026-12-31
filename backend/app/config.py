@@ -78,6 +78,11 @@ class Settings:
     backup_retain_backups = int(os.environ.get("AGROVA_BACKUP_RETAIN_BACKUPS", "14"))
     backup_retain_days = int(os.environ.get("AGROVA_BACKUP_RETAIN_DAYS", "30"))
     backup_dir = DATA_DIR / "backups"
+    backup_offsite_url = os.environ.get("AGROVA_BACKUP_OFFSITE_URL", "")
+    backup_offsite_token = os.environ.get("AGROVA_BACKUP_OFFSITE_TOKEN", "")
+    log_retention_days = int(os.environ.get("AGROVA_LOG_RETENTION_DAYS", "30"))
+    preview_retention_days = int(os.environ.get("AGROVA_PREVIEW_RETENTION_DAYS", "30"))
+    auth_token_retention_days = int(os.environ.get("AGROVA_AUTH_TOKEN_RETENTION_DAYS", "7"))
 
     # Shared rate limiting is backed by the rate_limit_buckets table so all
     # workers/processes see the same counters. Memory is only a failure fallback.

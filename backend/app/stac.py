@@ -28,6 +28,8 @@ from rasterio.warp import reproject, transform_bounds
 from . import geo, satellite
 from .config import settings
 from .provider_status import record as record_provider_status
+from .provider_status import record_attempt, record_failure, record_retry
+from .request_context import get_request_id
 
 try:  # rasterio is a runtime dependency for real STAC processing
     import rasterio  # type: ignore
@@ -67,12 +69,15 @@ def _request_json(url: str, *, params: Mapping[str, Any] | None = None,
     attempts = 3
     for attempt in range(attempts):
         started = time.monotonic()
+        record_attempt("earth-search")
+        request_id = get_request_id()
         request = urllib.request.Request(
             full,
             data=data,
             headers={
                 "Accept": "application/json",
                 "User-Agent": "AGROVA/2.0 (+agriculture)",
+                "X-Request-ID": request_id,
                 **({"Content-Type": "application/json"} if data is not None else {}),
             },
         )
@@ -88,6 +93,7 @@ def _request_json(url: str, *, params: Mapping[str, Any] | None = None,
                 f"STAC request failed with HTTP {exc.code}: {body}", status=exc.code, detail=body
             )
             if exc.code not in (429, 500, 502, 503, 504) or attempt == attempts - 1:
+                record_failure("earth-search", str(last_error))
                 record_provider_status("earth-search", ok=False,
                                        latency_ms=(time.monotonic() - started) * 1000,
                                        error=str(last_error))
@@ -95,11 +101,13 @@ def _request_json(url: str, *, params: Mapping[str, Any] | None = None,
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             last_error = SatelliteUnavailable(f"STAC request failed: {exc}")
             if attempt == attempts - 1:
+                record_failure("earth-search", str(last_error))
                 record_provider_status("earth-search", ok=False,
                                        latency_ms=(time.monotonic() - started) * 1000,
                                        error=str(last_error))
                 raise last_error from exc
         if attempt < attempts - 1:
+            record_retry("earth-search")
             time.sleep(0.35 * (attempt + 1))
     raise last_error or SatelliteUnavailable("STAC request failed")
 

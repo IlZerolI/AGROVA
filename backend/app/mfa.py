@@ -95,3 +95,16 @@ def mask_secret(secret: str) -> str:
     if not secret:
         return ""
     return f"•••• {secret[-4:]}"
+
+
+def generate_recovery_codes(count: int = 10) -> list[str]:
+    """Return plaintext recovery codes once; callers store only their hashes."""
+    import secrets as _secrets
+
+    return [_secrets.token_hex(5) for _ in range(count)]
+
+
+def hash_recovery_code(code: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()

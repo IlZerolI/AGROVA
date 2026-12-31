@@ -591,7 +591,7 @@ def test_migration_adds_columns_and_preserves_rows(tmp_path, monkeypatch):
 
     monkeypatch.setattr(migrations, "engine", engine)
     result = migrations.migrate()
-    assert result["schema_version"] == 5
+    assert result["schema_version"] == 6
     with engine.connect() as conn:
         cols = {row[1] for row in conn.execute(text("PRAGMA table_info(satellite_scenes)"))}
         assert {"scene_metadata", "provider_url", "processing", "data_status"} <= cols
@@ -601,7 +601,7 @@ def test_migration_adds_columns_and_preserves_rows(tmp_path, monkeypatch):
         tables = {row[0] for row in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
         assert {"auth_tokens", "rate_limit_buckets"} <= tables
         assert conn.execute(text("SELECT COUNT(*) FROM satellite_scenes")).scalar() == 1
-        assert conn.execute(text("SELECT version FROM schema_version")).scalar() == 5
+        assert conn.execute(text("SELECT version FROM schema_version")).scalar() == 6
         # Existing values survive.
         assert conn.execute(text("SELECT scene_id FROM satellite_scenes WHERE id='old1'")).scalar() == "S2A_OLD"
         assert conn.execute(text("SELECT username FROM users WHERE id='u1'")).scalar() == "olduser"

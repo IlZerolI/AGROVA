@@ -8,13 +8,16 @@ satellite.py, recommendations.py) and never inside this router.
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
+import hmac
 import io
 import json
 import logging
 import os
 import secrets
 import shutil
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -22,11 +25,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import delete, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -40,15 +44,20 @@ from .emailer import EmailUnavailable, send_email
 from .mfa import (
     decrypt_secret,
     encrypt_secret,
+    generate_recovery_codes,
     generate_totp_secret,
+    hash_recovery_code,
     totp_uri,
     verify_totp,
 )
 from .ratelimit import rate_limiter
+from .request_context import set_request_id
 from .models import (
-    Activity, AuditLog, CostRecord, CropCycle, CropType, Farm, Field, IrrigationRecord,
-    RecommendationRun, RevenueRecord, SatelliteIndex, SatelliteScene, SoilObservation, User,
-    FieldReport, AuthToken, RevokedToken, utcnow, utcnow_naive,
+    Activity, AlertEvent, AlertRule, AuditLog, BackgroundJob, CostRecord, CropCycle,
+    CropType, Farm, Field, IdempotencyKey, IrrigationRecord, MfaRecoveryCode,
+    Notification, RecommendationFeedback, RecommendationRun, ReportRevision,
+    RevenueRecord, SatelliteIndex, SatelliteScene, SoilObservation, User, UserSession,
+    FieldReport, AuthToken, RevokedToken, WeatherHistory, utcnow, utcnow_naive,
 )
 from .migrations import SCHEMA_VERSION
 from .schemas import (
@@ -56,6 +65,8 @@ from .schemas import (
     IrrigationIn, LoginIn, MfaVerifyIn, PasswordResetConfirmIn, PasswordResetRequestIn,
     RecommendationRunIn, RegisterIn, RevenueIn, SatelliteLoadIn, SatelliteSearchIn, SoilIn,
     SyncPushIn, PasswordChangeIn, AccountActionIn, TwoFaDisableIn, TwoFaEnableIn,
+    RecoveryCodesIn, AlertRuleIn, RecommendationFeedbackIn, ReportRevisionIn,
+    BackgroundJobIn, FieldCompareIn, CycleCompareIn,
 )
 from .security import (
     create_mfa_token,
@@ -113,6 +124,8 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info:
             payload["error"] = self.formatException(record.exc_info)
+        if getattr(record, "request_id", None):
+            payload["request_id"] = record.request_id
         return json.dumps(payload, default=str)
 
 
@@ -181,6 +194,7 @@ def _apply_security_headers(response, request) -> None:
 @app.middleware("http")
 async def hardening_middleware(request, call_next):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+    set_request_id(request_id)
     if request.method in {"POST", "PUT", "PATCH"}:
         try:
             content_length = int(request.headers.get("content-length") or 0)
@@ -227,6 +241,7 @@ async def hardening_middleware(request, call_next):
         getattr(response, "status_code", None),
         (time.time() - start) * 1000,
         request.client.host if request.client else "local",
+        extra={"request_id": request_id},
     )
     response.headers["X-Request-ID"] = request_id
     _apply_security_headers(response, request)
@@ -321,8 +336,12 @@ def get_current_user(
     if not is_access_token(payload, user.token_version):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session expired, revoked, or MFA required")
     jti = payload.get("jti")
-    if jti and db.get(RevokedToken, str(jti)) is not None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked")
+    if jti:
+        session = db.get(UserSession, str(jti))
+        if session is None or session.revoked_at is not None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked")
+        if db.get(RevokedToken, str(jti)) is not None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked")
     return user
 
 
@@ -360,11 +379,279 @@ def get_crop_or_404(db: Session, crop_type_id: str, user: User) -> CropType:
     return crop
 
 
+def _audit_hash(prev_hash: str, row: AuditLog) -> str:
+    """Hash the immutable audit fields plus the previous hash (tamper-evident)."""
+    payload = json.dumps(
+        {
+            "seq": row.seq,
+            "user_id": row.user_id,
+            "action": row.action,
+            "entity": row.entity,
+            "entity_id": row.entity_id,
+            "details": row.details,
+            "created_at": (
+            row.created_at.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+            if row.created_at and row.created_at.tzinfo
+            else (row.created_at.isoformat() if row.created_at else None)
+        ),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(f"{prev_hash}|{payload}".encode("utf-8")).hexdigest()
+
+
 def _audit(db: Session, user: User | None, action: str, entity: str, entity_id: str, details: dict | None = None) -> None:
-    db.add(AuditLog(
-        id=uuid.uuid4().hex, user_id=user.id if user else None, action=action,
-        entity=entity, entity_id=entity_id, details=details or {}, created_at=utcnow(),
-    ))
+    last_stmt = select(AuditLog).where(AuditLog.audit_hash.is_not(None))
+    if user is not None:
+        last_stmt = last_stmt.where(AuditLog.user_id == user.id)
+    last = db.execute(last_stmt.order_by(AuditLog.seq.desc()).limit(1)).scalars().first()
+    seq = int(last.seq or 0) + 1 if last and last.seq is not None else 1
+    prev = str(last.audit_hash) if last and last.audit_hash else "GENESIS"
+    row = AuditLog(
+        id=uuid.uuid4().hex,
+        user_id=user.id if user else None,
+        action=action,
+        entity=entity,
+        entity_id=entity_id,
+        details=details or {},
+        created_at=utcnow_naive(),
+        seq=seq,
+        prev_hash=prev,
+    )
+    row.audit_hash = _audit_hash(prev, row)
+    db.add(row)
+
+
+def _verify_audit_integrity(db: Session, user_id: str | None = None) -> dict[str, Any]:
+    stmt = select(AuditLog).order_by(AuditLog.seq.asc(), AuditLog.created_at.asc())
+    if user_id is not None:
+        stmt = stmt.where(AuditLog.user_id == user_id)
+    rows = db.execute(stmt).scalars().all()
+    expected_prev = "GENESIS"
+    verified = 0
+    legacy = 0
+    issues: list[dict[str, Any]] = []
+    for row in rows:
+        if row.audit_hash:
+            expected = _audit_hash(expected_prev, row)
+            if row.prev_hash != expected_prev or row.audit_hash != expected:
+                issues.append({"id": row.id, "seq": row.seq, "reason": "hash_chain_mismatch"})
+            else:
+                verified += 1
+            expected_prev = str(row.audit_hash)
+        else:
+            legacy += 1
+    return {
+        "ok": not issues,
+        "verified_entries": verified,
+        "legacy_entries": legacy,
+        "issues": issues[:100],
+        "issue_count": len(issues),
+    }
+
+
+def _notify(db: Session, user: User, title: str, body: str = "", severity: str = "info",
+            entity_type: str = "", entity_id: str = "") -> Notification:
+    existing = db.execute(
+        select(Notification).where(
+            Notification.user_id == user.id,
+            Notification.title == title,
+            Notification.entity_type == entity_type,
+            Notification.entity_id == entity_id,
+        )
+    ).scalars().first()
+    if existing is not None:
+        return existing
+    notification = Notification(
+        id=uuid.uuid4().hex, user_id=user.id, title=title[:240], body=body[:2000],
+        severity=severity, entity_type=entity_type, entity_id=entity_id,
+    )
+    db.add(notification)
+    db.flush()
+    return notification
+
+
+def _field_metrics(field: Field, db: Session) -> dict[str, Any]:
+    cycles = db.query(CropCycle).filter(CropCycle.field_id == field.id).all()
+    activities = db.query(Activity).filter(Activity.field_id == field.id).all()
+    soil = db.query(SoilObservation).filter(SoilObservation.field_id == field.id).all()
+    irrigation = db.query(IrrigationRecord).filter(IrrigationRecord.field_id == field.id).all()
+    weather = db.query(WeatherHistory).filter(WeatherHistory.field_id == field.id).all()
+    return {
+        "field_id": field.id,
+        "name": field.name,
+        "area_m2": field.area_m2,
+        "cycles": len(cycles),
+        "active_cycles": sum(1 for c in cycles if c.status == "ACTIVE"),
+        "activities": len(activities),
+        "soil_observations": len(soil),
+        "irrigation_records": len(irrigation),
+        "weather_days": len(weather),
+        "latest_soil_ph": soil[0].ph if soil else None,
+        "latest_moisture_pct": soil[0].moisture_pct if soil else None,
+    }
+
+
+def _cycle_metrics(cycle: CropCycle, db: Session) -> dict[str, Any]:
+    activities = db.query(Activity).filter(Activity.field_id == cycle.field_id).all()
+    irrigation = db.query(IrrigationRecord).filter(IrrigationRecord.field_id == cycle.field_id).all()
+    return {
+        "cycle_id": cycle.id,
+        "field_id": cycle.field_id,
+        "crop_type_id": cycle.crop_type_id,
+        "variety": cycle.variety,
+        "status": cycle.status,
+        "planting_date": _iso(cycle.planting_date),
+        "harvest_date": _iso(cycle.harvest_date),
+        "harvest_quantity": cycle.harvest_quantity,
+        "activities": len(activities),
+        "irrigation_records": len(irrigation),
+    }
+
+
+def _field_quality(field: Field, db: Session) -> dict[str, Any]:
+    weather = db.query(WeatherHistory).filter(WeatherHistory.field_id == field.id).all()
+    soil = db.query(SoilObservation).filter(SoilObservation.field_id == field.id).all()
+    irrigation = db.query(IrrigationRecord).filter(IrrigationRecord.field_id == field.id).all()
+    runs = db.query(RecommendationRun).filter(RecommendationRun.field_id == field.id).all()
+    reports = db.query(FieldReport).filter(FieldReport.field_id == field.id).all()
+    checks: list[dict[str, Any]] = []
+    score = 100
+
+    def check(name: str, status: str, detail: str, impact: int) -> None:
+        nonlocal score
+        checks.append({"name": name, "status": status, "detail": detail, "impact": impact})
+        if status != "ok":
+            score -= impact
+
+    check("weather_history", "ok" if weather else "missing",
+          f"{len(weather)} weather days" if weather else "No weather history for this field",
+          25 if not weather else 0)
+    check("soil_observations", "ok" if soil else "missing",
+          f"{len(soil)} soil observations" if soil else "No soil observations",
+          20 if not soil else 0)
+    check("irrigation_records", "ok" if irrigation else "warning",
+          f"{len(irrigation)} irrigation records" if irrigation else "No irrigation records",
+          10 if not irrigation else 0)
+    check("recommendation_runs", "ok" if runs else "warning",
+          f"{len(runs)} recommendation runs" if runs else "No recommendation runs",
+          10 if not runs else 0)
+    check("reports", "ok" if reports else "warning",
+          f"{len(reports)} reports" if reports else "No field reports",
+          5 if not reports else 0)
+    if soil and soil[0].moisture_pct is not None and not 0 <= soil[0].moisture_pct <= 100:
+        check("soil_moisture_range", "invalid", "Latest moisture is outside 0-100%", 30)
+    if soil and soil[0].ph is not None and not 0 <= soil[0].ph <= 14:
+        check("soil_ph_range", "invalid", "Latest pH is outside 0-14", 30)
+    return {
+        "field_id": field.id,
+        "quality_score": max(0, min(100, score)),
+        "checks": checks,
+        "gaps": [c["name"] for c in checks if c["status"] in ("missing", "invalid")],
+        "limitations": [
+            "Quality is based on recorded data coverage and simple range checks; it is not a soil, weather or crop model.",
+            "Missing records are not imputed and do not prove the field is unmanaged.",
+        ],
+    }
+
+
+def _evaluate_alert_rule(rule: AlertRule, field: Field, db: Session) -> dict[str, Any] | None:
+    metric = str(rule.params.get("metric", "tmax_c"))
+    threshold = float(rule.params.get("threshold", 0))
+    operator = str(rule.params.get("operator", ">="))
+    latest = db.query(WeatherHistory).filter(WeatherHistory.field_id == field.id) \
+        .order_by(WeatherHistory.date.desc()).first()
+    if latest is None:
+        return None
+    value = getattr(latest, metric, None)
+    if value is None:
+        return None
+    if operator == ">=":
+        triggered = float(value) >= threshold
+    elif operator == "<=":
+        triggered = float(value) <= threshold
+    elif operator == ">":
+        triggered = float(value) > threshold
+    elif operator == "<":
+        triggered = float(value) < threshold
+    else:
+        raise ValueError("operator must be one of >=, <=, >, <")
+    if not triggered:
+        return None
+    day = latest.date.date().isoformat() if hasattr(latest.date, "date") else str(latest.date)[:10]
+    dedupe_key = f"alert:{rule.id}:{field.id}:{metric}:{day}:{round(float(value), 2)}"
+    existing = db.execute(select(AlertEvent).where(AlertEvent.dedupe_key == dedupe_key)).scalars().first()
+    if existing is not None:
+        return {"created": False, "event": existing}
+    event = AlertEvent(
+        id=uuid.uuid4().hex, user_id=rule.user_id, rule_id=rule.id, field_id=field.id,
+        severity="severe" if threshold >= 30 else "action",
+        title=f"{rule.name}: {metric} {float(value):.1f} {operator} {threshold:.1f}",
+        body=f"Latest weather observation on {day} recorded {float(value):.1f}; rule evaluated from stored weather data.",
+        dedupe_key=dedupe_key,
+    )
+    db.add(event)
+    db.flush()
+    _notify(db, db.get(User, rule.user_id), event.title, event.body, "warning",
+            "alert_event", event.id)
+    db.commit()
+    return {"created": True, "event": event}
+
+
+def _diff_payload(left: Any, right: Any, path: str = "$") -> list[dict[str, Any]]:
+    if type(left) is not type(right):
+        return [{"path": path, "left": left, "right": right}]
+    if isinstance(left, dict):
+        out = []
+        for key in sorted(set(left) | set(right)):
+            out.extend(_diff_payload(left.get(key), right.get(key), f"{path}.{key}"))
+        return out
+    if isinstance(left, list):
+        out = []
+        for index in range(max(len(left), len(right))):
+            if index < len(left) and index < len(right):
+                out.extend(_diff_payload(left[index], right[index], f"{path}[{index}]"))
+            elif index < len(left):
+                out.append({"path": f"{path}[{index}]", "left": left[index], "right": None})
+            else:
+                out.append({"path": f"{path}[{index}]", "left": None, "right": right[index]})
+        return out
+    return [] if left == right else [{"path": path, "left": left, "right": right}]
+
+
+def _idempotent(func):
+    """Store a sync/push response keyed by Idempotency-Key and user."""
+
+    def wrapper(request: Request, payload: SyncPushIn,
+                user: User = Depends(get_current_user),
+                db: Session = Depends(get_db)):
+        key = request.headers.get("Idempotency-Key") if request is not None else None
+        if key:
+            request_hash = hashlib.sha256(
+                json.dumps(payload.model_dump(mode="json"), sort_keys=True, default=str).encode()
+            ).hexdigest()
+            existing = db.execute(
+                select(IdempotencyKey).where(IdempotencyKey.key == key,
+                                            IdempotencyKey.user_id == user.id)
+            ).scalars().first()
+            if existing is not None:
+                if existing.request_hash != request_hash:
+                    raise HTTPException(status.HTTP_409_CONFLICT,
+                                        detail={"code": "idempotency_key_reuse",
+                                                "message": "This Idempotency-Key was used with a different payload."})
+                return existing.response_json
+        response = func(payload, user, db)
+        if key:
+            db.add(IdempotencyKey(
+                key=key, user_id=user.id, request_hash=request_hash,
+                status_code=200, response_json=response,
+                expires_at=utcnow_naive() + timedelta(hours=24),
+            ))
+            db.commit()
+        return response
+
+    return wrapper
 
 
 def _naive_utc(value: datetime | None) -> datetime | None:
@@ -394,9 +681,22 @@ def _public_user(user: User) -> dict[str, Any]:
     }
 
 
-def _token_response(user: User, **extra: Any) -> dict[str, Any]:
+def _token_response(user: User, db: Session | None = None, **extra: Any) -> dict[str, Any]:
+    token = create_token(user.id, token_version=user.token_version)
+    if db is not None:
+        payload = decode_token(token)
+        if payload and payload.get("jti"):
+            db.add(UserSession(
+                jti=str(payload["jti"]),
+                user_id=user.id,
+                created_at=utcnow(),
+                last_seen_at=utcnow(),
+                user_agent="unknown",
+                ip="unknown",
+            ))
+            db.commit()
     return {
-        "access_token": create_token(user.id, token_version=user.token_version),
+        "access_token": token,
         "token_type": "bearer",
         "user": _public_user(user),
         **extra,
@@ -637,7 +937,7 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
             "user": _public_user(user),
             "verification_url": verification_url,
         }
-    return _token_response(user, verification_url=verification_url)
+    return _token_response(user, db, verification_url=verification_url)
 
 
 @app.post("/api/auth/login")
@@ -678,7 +978,7 @@ def login(payload: LoginIn, db: Session = Depends(get_db)):
             "message": "Verify your email address before signing in.",
             "user": _public_user(user),
         }
-    return _token_response(user)
+    return _token_response(user, db)
 
 
 @app.post("/api/auth/mfa/verify")
@@ -695,6 +995,21 @@ def mfa_verify(payload: MfaVerifyIn, db: Session = Depends(get_db)):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "MFA is misconfigured")
     step = verify_totp(secret, payload.code, user.totp_last_step)
     if step is None:
+        recovery = (
+            db.query(MfaRecoveryCode)
+            .filter(
+                MfaRecoveryCode.user_id == user.id,
+                MfaRecoveryCode.used_at.is_(None),
+                MfaRecoveryCode.code_hash == hash_recovery_code(payload.code),
+            )
+            .first()
+        )
+        if recovery is not None:
+            recovery.used_at = utcnow()
+            db.commit()
+            _audit(db, user, "auth.mfa_recovery_login", "users", user.id, {})
+            db.commit()
+            return _token_response(user, db)
         _audit(db, user, "auth.mfa_failed", "users", user.id, {})
         db.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid MFA code")
@@ -702,7 +1017,7 @@ def mfa_verify(payload: MfaVerifyIn, db: Session = Depends(get_db)):
     db.commit()
     _audit(db, user, "auth.mfa_login", "users", user.id, {})
     db.commit()
-    return _token_response(user)
+    return _token_response(user, db)
 
 
 @app.post("/api/auth/2fa/setup")
@@ -757,6 +1072,23 @@ def twofa_disable(payload: TwoFaDisableIn, user: User = Depends(get_current_user
     return {"enabled": False}
 
 
+@app.post("/api/auth/2fa/recovery-codes")
+def issue_recovery_codes(payload: RecoveryCodesIn, user: User = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    if not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid password")
+    if not user.totp_enabled:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Enable 2FA before issuing recovery codes")
+    db.query(MfaRecoveryCode).filter(MfaRecoveryCode.user_id == user.id).delete()
+    codes = generate_recovery_codes(10)
+    for code in codes:
+        db.add(MfaRecoveryCode(user_id=user.id, code_hash=hash_recovery_code(code)))
+    db.commit()
+    _audit(db, user, "auth.recovery_codes_issued", "users", user.id, {"count": len(codes)})
+    db.commit()
+    return {"codes": codes, "message": "Store these recovery codes now; they are shown once and hashed at rest."}
+
+
 @app.post("/api/auth/password-change")
 def password_change(payload: PasswordChangeIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if not verify_password(payload.current_password, user.password_hash):
@@ -780,6 +1112,11 @@ def logout(user: User = Depends(get_current_user), credentials: HTTPAuthorizatio
         payload = decode_token(credentials.credentials)
         if payload and payload.get("purpose") == "access" and payload.get("sub") == user.id:
             _revoke_payload(db, payload, "logout")
+            session = db.get(UserSession, str(payload.get("jti")))
+            if session is not None:
+                session.revoked_at = utcnow()
+                session.revoked_reason = "logout"
+                db.commit()
     return {"revoked": True}
 
 
@@ -841,10 +1178,69 @@ def _delete_user_data(db: Session, user: User) -> None:
 @app.post("/api/auth/logout-all")
 def logout_all(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     user.token_version = int(user.token_version or 0) + 1
+    now = utcnow()
+    db.query(UserSession).filter(UserSession.user_id == user.id, UserSession.revoked_at.is_(None)).update(
+        {UserSession.revoked_at: now, UserSession.revoked_reason: "logout_all"},
+        synchronize_session=False,
+    )
     db.commit()
     _audit(db, user, "auth.logout_all", "users", user.id, {})
     db.commit()
     return {"revoked": True}
+
+
+@app.get("/api/auth/sessions")
+def list_sessions(user: User = Depends(get_current_user),
+                  credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                  db: Session = Depends(get_db)):
+    current_jti = ""
+    if credentials is not None:
+        payload = decode_token(credentials.credentials)
+        current_jti = str(payload.get("jti") or "") if payload else ""
+    rows = db.execute(
+        select(UserSession).where(UserSession.user_id == user.id)
+        .order_by(UserSession.created_at.desc())
+    ).scalars().all()
+    return {
+        "current_jti": current_jti,
+        "sessions": [
+            {
+                "jti": row.jti,
+                "current": row.jti == current_jti,
+                "created_at": _iso(row.created_at),
+                "last_seen_at": _iso(row.last_seen_at),
+                "user_agent": row.user_agent,
+                "ip": row.ip,
+                "revoked": row.revoked_at is not None,
+                "revoked_reason": row.revoked_reason,
+            }
+            for row in rows
+        ],
+    }
+
+
+@app.delete("/api/auth/sessions/{jti}")
+def revoke_session(jti: str, user: User = Depends(get_current_user),
+                  credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                  db: Session = Depends(get_db)):
+    current_jti = ""
+    if credentials is not None:
+        payload = decode_token(credentials.credentials)
+        current_jti = str(payload.get("jti") or "") if payload else ""
+    if jti == current_jti:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Revoke another session or use logout-all")
+    session = db.get(UserSession, jti)
+    if session is None or session.user_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
+    now = utcnow()
+    session.revoked_at = now
+    session.revoked_reason = "user_revoked"
+    db.add(RevokedToken(jti=jti, user_id=user.id, expires_at=now + timedelta(days=1),
+                       reason="user_revoked", created_at=now))
+    db.commit()
+    _audit(db, user, "auth.session_revoked", "user_session", jti, {})
+    db.commit()
+    return {"revoked": True, "jti": jti}
 
 
 @app.get("/api/audit")
@@ -873,6 +1269,327 @@ def export_audit(user: User = Depends(get_current_user), db: Session = Depends(g
         return Response(buffer.getvalue(), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="audit.csv"'})
     return [{"id": row.id, "action": row.action, "entity": row.entity, "entity_id": row.entity_id,
              "details": row.details, "created_at": _iso(row.created_at)} for row in rows]
+
+
+@app.get("/api/audit/integrity")
+def audit_integrity(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _verify_audit_integrity(db, user_id=user.id)
+
+
+@app.get("/api/alert-rules")
+def list_alert_rules(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rules = db.execute(select(AlertRule).where(AlertRule.user_id == user.id)
+                       .order_by(AlertRule.created_at.desc())).scalars().all()
+    return [{"id": r.id, "name": r.name, "rule_type": r.rule_type, "field_id": r.field_id,
+             "params": r.params, "enabled": r.enabled, "created_at": _iso(r.created_at)} for r in rules]
+
+
+@app.post("/api/alert-rules")
+def create_alert_rule(payload: AlertRuleIn, user: User = Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    field = None
+    if payload.field_id:
+        field = _assert_field_access(user, payload.field_id, db)
+    rule = AlertRule(id=uuid.uuid4().hex, user_id=user.id, field_id=field.id if field else None,
+                    name=payload.name[:160], rule_type=payload.rule_type, params=payload.params,
+                    enabled=payload.enabled, created_at=utcnow())
+    db.add(rule)
+    db.commit()
+    _audit(db, user, "alert_rule.create", "alert_rules", rule.id, {"field_id": rule.field_id})
+    db.commit()
+    return {"id": rule.id, "name": rule.name, "field_id": rule.field_id, "params": rule.params,
+            "enabled": rule.enabled}
+
+
+@app.post("/api/alert-rules/{rule_id}/evaluate")
+def evaluate_alert_rule(rule_id: str, field_id: str | None = None, user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    rule = db.get(AlertRule, rule_id)
+    if rule is None or rule.user_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Alert rule not found")
+    if field_id is not None:
+        fields = [_assert_field_access(user, field_id, db)]
+    else:
+        fields = db.query(Field).join(Farm, Field.farm_id == Farm.id) \
+            .filter(Farm.owner_id == user.id).all()
+    results: list[dict[str, Any]] = []
+    for field in fields:
+        try:
+            result = _evaluate_alert_rule(rule, field, db)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
+        if result is None:
+            results.append({"field_id": field.id, "created": False, "reason": "no_trigger_or_data"})
+        else:
+            results.append({"field_id": field.id, **result})
+    return {"rule_id": rule.id, "evaluated": len(fields), "results": results}
+
+
+@app.get("/api/alerts")
+def list_alerts(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                limit: int = Query(100, ge=1, le=500)):
+    rows = db.execute(select(AlertEvent).where(AlertEvent.user_id == user.id)
+                     .order_by(AlertEvent.created_at.desc()).limit(limit)).scalars().all()
+    return [{"id": r.id, "rule_id": r.rule_id, "field_id": r.field_id, "severity": r.severity,
+             "title": r.title, "body": r.body, "created_at": _iso(r.created_at)} for r in rows]
+
+
+@app.post("/api/recommendations/feedback")
+def record_feedback(payload: RecommendationFeedbackIn, user: User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    action = payload.action.lower()
+    if action not in {"accepted", "rejected", "snoozed"}:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_feedback_action",
+                                    "message": "action must be accepted, rejected or snoozed"})
+    run = db.get(RecommendationRun, payload.run_id) if payload.run_id else None
+    field_id = payload.field_id or (run.field_id if run else None)
+    if field_id is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "run_id or field_id is required")
+    field = _assert_field_access(user, field_id, db)
+    if run is not None and run.field_id != field.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "run_id does not belong to field_id")
+    feedback = RecommendationFeedback(
+        id=uuid.uuid4().hex, user_id=user.id, field_id=field.id, rule_id=payload.rule_id or "",
+        run_id=run.id if run else None, action=action, note=payload.note[:1000], created_at=utcnow(),
+    )
+    db.add(feedback)
+    db.commit()
+    _audit(db, user, "recommendation.feedback", "recommendation_feedback", feedback.id,
+           {"action": action, "run_id": feedback.run_id})
+    db.commit()
+    return {"id": feedback.id, "action": feedback.action, "field_id": field.id,
+            "run_id": feedback.run_id, "created_at": _iso(feedback.created_at)}
+
+
+@app.get("/api/recommendations/feedback")
+def list_feedback(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                  field_id: str | None = None, limit: int = Query(100, ge=1, le=500)):
+    stmt = select(RecommendationFeedback).where(RecommendationFeedback.user_id == user.id)
+    if field_id is not None:
+        _assert_field_access(user, field_id, db)
+        stmt = stmt.where(RecommendationFeedback.field_id == field_id)
+    rows = db.execute(stmt.order_by(RecommendationFeedback.created_at.desc()).limit(limit)).scalars().all()
+    return [{"id": r.id, "field_id": r.field_id, "run_id": r.run_id, "rule_id": r.rule_id,
+             "action": r.action, "note": r.note, "created_at": _iso(r.created_at)} for r in rows]
+
+
+@app.get("/api/notifications")
+def list_notifications(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                      limit: int = Query(100, ge=1, le=500)):
+    rows = db.execute(select(Notification).where(Notification.user_id == user.id)
+                     .order_by(Notification.created_at.desc()).limit(limit)).scalars().all()
+    return [{"id": r.id, "title": r.title, "body": r.body, "severity": r.severity,
+             "read": r.read_at is not None, "entity_type": r.entity_type, "entity_id": r.entity_id,
+             "created_at": _iso(r.created_at)} for r in rows]
+
+
+@app.post("/api/notifications/{notification_id}/read")
+def read_notification(notification_id: str, user: User = Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    notification = db.get(Notification, notification_id)
+    if notification is None or notification.user_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Notification not found")
+    notification.read_at = utcnow()
+    db.commit()
+    return {"read": True}
+
+
+@app.post("/api/notifications/read-all")
+def read_all_notifications(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    result = db.execute(select(Notification).where(Notification.user_id == user.id,
+                                                  Notification.read_at.is_(None))).scalars().all()
+    now = utcnow()
+    for row in result:
+        row.read_at = now
+    db.commit()
+    return {"read": len(result)}
+
+
+@app.post("/api/fields/{field_id}/reports/{report_id}/revisions")
+def add_report_revision(field_id: str, report_id: str, payload: ReportRevisionIn,
+                       user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    field = get_field_or_404(user, field_id, db)
+    report = db.get(FieldReport, report_id)
+    if report is None or report.field_id != field.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Report not found")
+    latest = db.execute(select(ReportRevision).where(ReportRevision.report_id == report.id)
+                       .order_by(ReportRevision.version.desc()).limit(1)).scalars().first()
+    revision = ReportRevision(
+        id=uuid.uuid4().hex, report_id=report.id,
+        version=(int(latest.version) + 1) if latest else 1,
+        parent_id=latest.id if latest else None, payload=payload.payload, created_at=utcnow(),
+    )
+    db.add(revision)
+    db.commit()
+    _audit(db, user, "report.revision_added", "field_reports", report.id,
+           {"version": revision.version, "parent_id": revision.parent_id})
+    db.commit()
+    return {"id": revision.id, "report_id": report.id, "version": revision.version,
+            "parent_id": revision.parent_id, "created_at": _iso(revision.created_at)}
+
+
+@app.get("/api/fields/{field_id}/reports/{report_id}/revisions")
+def list_report_revisions(field_id: str, report_id: str, user: User = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    field = get_field_or_404(user, field_id, db)
+    report = db.get(FieldReport, report_id)
+    if report is None or report.field_id != field.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Report not found")
+    rows = db.execute(select(ReportRevision).where(ReportRevision.report_id == report.id)
+                     .order_by(ReportRevision.version.asc())).scalars().all()
+    return [{"id": r.id, "report_id": r.report_id, "version": r.version, "parent_id": r.parent_id,
+             "created_at": _iso(r.created_at), "payload": r.payload} for r in rows]
+
+
+@app.get("/api/fields/{field_id}/reports/{report_id}/revisions/diff")
+def diff_report_revisions(field_id: str, report_id: str, from_version: int, to_version: int,
+                         user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    field = get_field_or_404(user, field_id, db)
+    report = db.get(FieldReport, report_id)
+    if report is None or report.field_id != field.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Report not found")
+    left = db.execute(select(ReportRevision).where(ReportRevision.report_id == report.id,
+                                                   ReportRevision.version == from_version)).scalars().first()
+    right = db.execute(select(ReportRevision).where(ReportRevision.report_id == report.id,
+                                                   ReportRevision.version == to_version)).scalars().first()
+    if left is None or right is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Report revision not found")
+    return {"from_version": from_version, "to_version": to_version,
+            "diff": _diff_payload(left.payload, right.payload)}
+
+
+@app.post("/api/fields/compare")
+def compare_fields(payload: FieldCompareIn, user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    if len(payload.field_ids) < 2 or len(payload.field_ids) > 20:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provide between 2 and 20 field ids")
+    fields = []
+    for field_id in payload.field_ids:
+        fields.append(_assert_field_access(user, field_id, db))
+    return {"fields": [_field_metrics(field, db) for field in fields]}
+
+
+@app.post("/api/cycles/compare")
+def compare_cycles(payload: CycleCompareIn, user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    if len(payload.cycle_ids) < 2 or len(payload.cycle_ids) > 20:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Provide between 2 and 20 cycle ids")
+    cycles = []
+    for cycle_id in payload.cycle_ids:
+        cycle = db.get(CropCycle, cycle_id)
+        if cycle is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Crop cycle not found")
+        _assert_field_access(user, cycle.field_id, db)
+        cycles.append(cycle)
+    return {"cycles": [_cycle_metrics(cycle, db) for cycle in cycles]}
+
+
+@app.get("/api/fields/{field_id}/quality")
+def field_quality(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    field = get_field_or_404(user, field_id, db)
+    return _field_quality(field, db)
+
+
+def _run_background_job(job_id: str) -> None:
+    with SessionLocal() as db:
+        job = db.get(BackgroundJob, job_id)
+        if job is None or job.status != "QUEUED":
+            return
+        job.status = "RUNNING"
+        job.started_at = utcnow()
+        db.commit()
+        try:
+            if job.type == "field_report" and job.payload.get("field_id"):
+                field = db.get(Field, job.payload["field_id"])
+                if field is None:
+                    raise ValueError("field not found")
+                result = _field_metrics(field, db)
+            elif job.type == "field_analytics" and job.payload.get("field_id"):
+                field = db.get(Field, job.payload["field_id"])
+                if field is None:
+                    raise ValueError("field not found")
+                result = _field_quality(field, db)
+            elif job.type == "satellite_search" and job.payload.get("field_id"):
+                field = db.get(Field, job.payload["field_id"])
+                if field is None:
+                    raise ValueError("field not found")
+                bounds = geo.geometry_bounds(field.geometry)
+                bbox = [bounds["min_lon"], bounds["min_lat"], bounds["max_lon"], bounds["max_lat"]]
+                try:
+                    scenes = stac.search_scenes(bbox, None, None, None, limit=24)
+                except stac.SatelliteUnavailable as exc:
+                    raise ValueError(f"satellite provider unavailable: {exc}") from exc
+                existing = {
+                    s.scene_id for s in db.query(SatelliteScene)
+                    .filter(SatelliteScene.field_id == field.id,
+                            SatelliteScene.provider == "earth-search").all()
+                }
+                stored = 0
+                scene_ids: list[str] = []
+                for meta in scenes[:10]:
+                    scene_id = str(meta.get("scene_id") or "")
+                    if scene_id and scene_id not in existing:
+                        _store_stac_scene(db, field, meta)
+                        stored += 1
+                    if scene_id:
+                        scene_ids.append(scene_id)
+                result = {
+                    "count": len(scenes),
+                    "stored": stored,
+                    "scene_ids": scene_ids,
+                    "limitations": [
+                        "Job stores catalog metadata; indices are computed when a scene is loaded.",
+                        "Scene availability and cloud cover are provider-side values at search time.",
+                    ],
+                }
+            else:
+                result = {"echo": job.payload}
+            job.status = "COMPLETED"
+            job.result = result
+            job.error = None
+        except Exception as exc:
+            job.status = "FAILED"
+            job.error = str(exc)[:1000]
+            job.result = None
+        finally:
+            job.finished_at = utcnow()
+            db.commit()
+
+
+@app.post("/api/jobs")
+def create_background_job(payload: BackgroundJobIn, user: User = Depends(get_current_user),
+                        db: Session = Depends(get_db)):
+    if payload.type not in {"field_report", "field_analytics", "satellite_search", "echo"}:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_job_type",
+                                    "message": "type must be field_report, field_analytics, satellite_search or echo"})
+    job = BackgroundJob(id=uuid.uuid4().hex, user_id=user.id, type=payload.type,
+                       payload=payload.payload, status="QUEUED", created_at=utcnow())
+    db.add(job)
+    db.commit()
+    threading.Thread(target=_run_background_job, args=(job.id,), daemon=True).start()
+    return {"id": job.id, "type": job.type, "status": job.status}
+
+
+@app.get("/api/jobs")
+def list_jobs(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+             limit: int = Query(50, ge=1, le=200)):
+    rows = db.execute(select(BackgroundJob).where(BackgroundJob.user_id == user.id)
+                     .order_by(BackgroundJob.created_at.desc()).limit(limit)).scalars().all()
+    return [{"id": j.id, "type": j.type, "status": j.status, "payload": j.payload,
+             "result": j.result, "error": j.error, "created_at": _iso(j.created_at),
+             "finished_at": _iso(j.finished_at)} for j in rows]
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.get(BackgroundJob, job_id)
+    if job is None or job.user_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
+    return {"id": job.id, "type": job.type, "status": job.status, "payload": job.payload,
+            "result": job.result, "error": job.error, "created_at": _iso(job.created_at),
+            "finished_at": _iso(job.finished_at)}
 
 
 @app.post("/api/account/export")
@@ -998,6 +1715,8 @@ def bootstrap(user: User = Depends(get_current_user), db: Session = Depends(get_
 # ---------------------------------------------------------------------------
 @app.get("/api/metrics")
 def metrics():
+    from .provider_status import snapshot
+
     lines = [
         "# HELP agrova_requests_total Total HTTP requests",
         "# TYPE agrova_requests_total counter",
@@ -1015,6 +1734,17 @@ def metrics():
         "# TYPE agrova_backup_failures_total counter",
         f"agrova_backup_failures_total {METRICS['backup_failures_total']}",
     ]
+    for provider, status in sorted(snapshot().items()):
+        safe = provider.replace('"', "'")
+        lines.append(f"# HELP agrova_provider_calls_total Provider calls for {provider}")
+        lines.append("# TYPE agrova_provider_calls_total counter")
+        lines.append(f'agrova_provider_calls_total{{provider="{safe}"}} {int(status.get("calls_total", 0))}')
+        lines.append(f'# HELP agrova_provider_retries_total Provider retries for {provider}')
+        lines.append("# TYPE agrova_provider_retries_total counter")
+        lines.append(f'agrova_provider_retries_total{{provider="{safe}"}} {int(status.get("retries_total", 0))}')
+        lines.append(f'# HELP agrova_provider_failures_total Provider failures for {provider}')
+        lines.append("# TYPE agrova_provider_failures_total counter")
+        lines.append(f'agrova_provider_failures_total{{provider="{safe}"}} {int(status.get("failures_total", 0))}')
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
 
@@ -1080,8 +1810,11 @@ def health(db: Session = Depends(get_db)):
 # Farms
 # ---------------------------------------------------------------------------
 @app.get("/api/farms")
-def list_farms(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_farms(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+              limit: int | None = Query(None, ge=1, le=500), offset: int = Query(0, ge=0)):
     farms = db.query(Farm).filter(Farm.owner_id == user.id).order_by(Farm.created_at).all()
+    if limit is not None:
+        farms = farms[offset:offset + limit]
     result = []
     for farm in farms:
         field_count = db.query(Field).filter(Field.farm_id == farm.id).count()
@@ -1148,9 +1881,12 @@ def delete_farm(farm_id: str, user: User = Depends(get_current_user), db: Sessio
 # Fields
 # ---------------------------------------------------------------------------
 @app.get("/api/farms/{farm_id}/fields")
-def list_farm_fields(farm_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_farm_fields(farm_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                    limit: int | None = Query(None, ge=1, le=500), offset: int = Query(0, ge=0)):
     get_farm_or_404(user, farm_id, db)
     fields = db.query(Field).filter(Field.farm_id == farm_id).order_by(Field.created_at).all()
+    if limit is not None:
+        fields = fields[offset:offset + limit]
     result = []
     for field in fields:
         item = _field_out(field)
@@ -1251,9 +1987,12 @@ def delete_field(field_id: str, user: User = Depends(get_current_user), db: Sess
 # Crop cycles and harvests
 # ---------------------------------------------------------------------------
 @app.get("/api/fields/{field_id}/cycles")
-def list_cycles(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_cycles(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+               limit: int | None = Query(None, ge=1, le=500), offset: int = Query(0, ge=0)):
     field = get_field_or_404(user, field_id, db)
     cycles = db.query(CropCycle).filter(CropCycle.field_id == field.id).order_by(CropCycle.planting_date.desc()).all()
+    if limit is not None:
+        cycles = cycles[offset:offset + limit]
     return [_cycle_payload(c, db, field) for c in cycles]
 
 
@@ -1338,11 +2077,13 @@ def record_harvest(cycle_id: str, payload: HarvestIn, user: User = Depends(get_c
 # ---------------------------------------------------------------------------
 @app.get("/api/fields/{field_id}/activities")
 def list_activities(field_id: str, limit: int = Query(default=50, ge=1, le=500),
+                    offset: int = Query(default=0, ge=0),
                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     field = get_field_or_404(user, field_id, db)
     rows = (
         db.query(Activity).filter(Activity.field_id == field.id)
-        .order_by(Activity.date.desc(), Activity.created_at.desc()).limit(limit).all()
+        .order_by(Activity.date.desc(), Activity.created_at.desc())
+        .offset(offset).limit(limit).all()
     )
     return [{"id": a.id, "type": a.type, "date": _iso(a.date), "notes": a.notes,
              "quantity": a.quantity, "unit": a.unit, "created_at": _iso(a.created_at)} for a in rows]
@@ -1407,12 +2148,15 @@ def delete_activity(activity_id: str, user: User = Depends(get_current_user), db
 # Soil observations
 # ---------------------------------------------------------------------------
 @app.get("/api/fields/{field_id}/soil")
-def list_soil(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_soil(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+             limit: int | None = Query(None, ge=1, le=500), offset: int = Query(0, ge=0)):
     field = get_field_or_404(user, field_id, db)
     rows = (
         db.query(SoilObservation).filter(SoilObservation.field_id == field.id)
         .order_by(SoilObservation.sample_date.desc()).all()
     )
+    if limit is not None:
+        rows = rows[offset:offset + limit]
     return [_soil_out(o) for o in rows]
 
 
@@ -1434,6 +2178,13 @@ def create_soil(field_id: str, payload: SoilIn, user: User = Depends(get_current
     field = get_field_or_404(user, field_id, db)
     if payload.field_id != field.id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "field_id does not match path")
+    if payload.ph is not None and not 0 <= payload.ph <= 14:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_soil_value", "field": "ph", "message": "pH must be between 0 and 14."})
+    if payload.moisture_pct is not None and not 0 <= payload.moisture_pct <= 100:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_soil_value", "field": "moisture_pct",
+                                    "message": "Moisture must be between 0 and 100%."})
     observation = SoilObservation(
         id=uuid.uuid4().hex, field_id=field.id, sample_date=_naive_utc(
             datetime.combine(payload.sample_date, datetime.min.time(), tzinfo=timezone.utc)
@@ -1471,12 +2222,15 @@ def delete_soil(observation_id: str, user: User = Depends(get_current_user), db:
 # Irrigation
 # ---------------------------------------------------------------------------
 @app.get("/api/fields/{field_id}/irrigation")
-def list_irrigation(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_irrigation(field_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                  limit: int | None = Query(None, ge=1, le=500), offset: int = Query(0, ge=0)):
     field = get_field_or_404(user, field_id, db)
     rows = (
         db.query(IrrigationRecord).filter(IrrigationRecord.field_id == field.id)
         .order_by(IrrigationRecord.date.desc()).all()
     )
+    if limit is not None:
+        rows = rows[offset:offset + limit]
     return [{
         "id": r.id, "field_id": r.field_id, "date": _iso(r.date), "method": r.method,
         "volume_m3": r.volume_m3, "duration_min": r.duration_min, "source": r.source,
@@ -1490,6 +2244,14 @@ def create_irrigation(field_id: str, payload: IrrigationIn, user: User = Depends
     field = get_field_or_404(user, field_id, db)
     if payload.field_id != field.id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "field_id does not match path")
+    if payload.volume_m3 is not None and payload.volume_m3 < 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_irrigation_value", "field": "volume_m3",
+                                    "message": "Volume must be non-negative."})
+    if payload.duration_min is not None and payload.duration_min < 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_irrigation_value", "field": "duration_min",
+                                    "message": "Duration must be non-negative."})
     record = IrrigationRecord(
         id=uuid.uuid4().hex, field_id=field.id,
         date=datetime.combine(payload.date, datetime.min.time(), tzinfo=timezone.utc).replace(tzinfo=None),
@@ -1958,6 +2720,8 @@ def list_recommendation_runs(
     field_id: str,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    limit: int | None = Query(None, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
     field = get_field_or_404(user, field_id, db)
     runs = (
@@ -1966,9 +2730,15 @@ def list_recommendation_runs(
         .order_by(RecommendationRun.created_at.desc())
         .all()
     )
+    total = len(runs)
+    if limit is not None:
+        runs = runs[offset:offset + limit]
     return {
         "field_id": field.id,
-        "count": len(runs),
+        "count": total,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "runs": [
             {
                 "id": r.id,
@@ -2219,6 +2989,8 @@ def list_field_reports(
     field_id: str,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    limit: int | None = Query(None, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
     field = get_field_or_404(user, field_id, db)
     reports = (
@@ -2227,9 +2999,15 @@ def list_field_reports(
         .order_by(FieldReport.created_at.desc())
         .all()
     )
+    total = len(reports)
+    if limit is not None:
+        reports = reports[offset:offset + limit]
     return {
         "field_id": field.id,
-        "count": len(reports),
+        "count": total,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "reports": [
             {
                 "id": r.id,
@@ -2603,6 +3381,8 @@ def list_stac_scenes(
     field_id: str,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    limit: int | None = Query(None, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
     get_field_or_404(user, field_id, db)
     scenes = (
@@ -2611,7 +3391,11 @@ def list_stac_scenes(
         .order_by(SatelliteScene.acquired_at.desc())
         .all()
     )
-    return {"field_id": field_id, "count": len(scenes), "scenes": [_scene_public(s, db) for s in scenes]}
+    total = len(scenes)
+    if limit is not None:
+        scenes = scenes[offset:offset + limit]
+    return {"field_id": field_id, "count": total, "total": total, "limit": limit,
+            "offset": offset, "scenes": [_scene_public(s, db) for s in scenes]}
 
 
 @app.get("/api/satellite/scenes/{scene_id}/image")
@@ -2701,6 +3485,10 @@ async def ingest_satellite_tif(
     db: Session = Depends(get_db),
 ):
     field = get_field_or_404(user, field_id, db)
+    if satellite.rasterio is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail={"code": "rasterio_unavailable",
+                                    "message": "Raster processing is unavailable."})
     filename = file.filename or ""
     if not filename.lower().endswith((".tif", ".tiff")):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "GeoTIFF upload must be a .tif/.tiff file")
@@ -2715,6 +3503,12 @@ async def ingest_satellite_tif(
             if size > settings.max_upload_bytes:
                 raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Upload too large")
             out.write(chunk)
+    with destination.open("rb") as fh:
+        header = fh.read(8)
+    if size < 64 or header[:4] not in (b"II*\x00", b"MM\x00*"):
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail={"code": "invalid_raster", "message": "Upload is not a TIFF (missing TIFF magic or too small)."})
     if acquired_at:
         try:
             acquired_dt = datetime.fromisoformat(acquired_at.replace("Z", "+00:00")).replace(tzinfo=None)
@@ -2814,7 +3608,7 @@ async def ingest_satellite_tif(
 
 
 @app.get("/api/satellite/scenes/{scene_id}/preview.png")
-def satellite_preview(scene_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def satellite_preview(scene_id: str, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     scene = db.get(SatelliteScene, scene_id)
     if scene is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Scene not found")
@@ -2824,7 +3618,16 @@ def satellite_preview(scene_id: str, user: User = Depends(get_current_user), db:
     path = settings.satellite_preview_dir / f"{scene.id}_ndvi.png"
     if not path.exists():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Preview not available")
-    return FileResponse(path, media_type="image/png")
+    etag = '"' + hashlib.sha256(path.read_bytes()).hexdigest()[:32] + '"'
+    last_modified = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    headers = {
+        "ETag": etag,
+        "Last-Modified": last_modified,
+        "Cache-Control": "private, max-age=3600, immutable",
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(path.read_bytes(), media_type="image/png", headers=headers)
 
 
 # ---------------------------------------------------------------------------
@@ -2928,6 +3731,7 @@ def sync_pull(since: str = "1970-01-01T00:00:00Z", user: User = Depends(get_curr
 
 
 @app.post("/api/sync/push")
+@_idempotent
 def sync_push(payload: SyncPushIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     applied: list[str] = []
     conflicts: list[dict[str, Any]] = []

@@ -277,7 +277,11 @@ class WeatherHistory(Base):
     """
 
     __tablename__ = "weather_history"
-    __table_args__ = (UniqueConstraint("field_id", "date", "provider", name="uq_weather_history_field_date_provider"),)
+
+    __table_args__ = (
+        Index("ix_weather_history_field_date", "field_id", "date"),
+        UniqueConstraint("field_id", "date", "provider", name="uq_weather_history_field_date_provider"),
+    )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     field_id: Mapped[str] = mapped_column(ForeignKey("fields.id"), index=True)
@@ -313,6 +317,8 @@ class RecommendationRun(Base):
 
     __tablename__ = "recommendation_runs"
 
+    __table_args__ = (Index("ix_recommendation_runs_field_created", "field_id", "created_at"),)
+
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     field_id: Mapped[str] = mapped_column(ForeignKey("fields.id"), index=True)
     cycle_id: Mapped[str | None] = mapped_column(ForeignKey("crop_cycles.id"), nullable=True)
@@ -327,6 +333,8 @@ class FieldReport(Base):
     """A generated, exportable field report snapshot."""
 
     __tablename__ = "field_reports"
+
+    __table_args__ = (Index("ix_field_reports_field_created", "field_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     field_id: Mapped[str] = mapped_column(ForeignKey("fields.id"), index=True)
@@ -383,6 +391,151 @@ class AuditLog(Base):
     entity_id: Mapped[str] = mapped_column(String(32), default="")
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    # Append-only hash chain. Legacy rows may have NULL seq/hash; new rows are
+    # hashed from the latest non-null hash.
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    prev_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    audit_hash: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+
+
+class MfaRecoveryCode(Base):
+    """Single-use, hashed MFA recovery codes. Plaintext is shown only once."""
+
+    __tablename__ = "mfa_recovery_codes"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class UserSession(Base):
+    """Active JWT session (jti) for listing/revoking individual devices."""
+
+    __tablename__ = "user_sessions"
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    user_agent: Mapped[str] = mapped_column(String(400), default="")
+    ip: Mapped[str] = mapped_column(String(100), default="")
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(80), nullable=True)
+
+
+class RecommendationFeedback(Base):
+    """Accept/reject/snooze feedback on a recommendation rule/run."""
+
+    __tablename__ = "recommendation_feedback"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    field_id: Mapped[str] = mapped_column(ForeignKey("fields.id"), index=True)
+    rule_id: Mapped[str] = mapped_column(String(120), default="")
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("recommendation_runs.id"), nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(24))  # accepted/rejected/snoozed
+    note: Mapped[str] = mapped_column(String(1000), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class Notification(Base):
+    """In-app notification for alerts and recommendation events."""
+
+    __tablename__ = "notifications"
+
+    __table_args__ = (Index("ix_notifications_user_read", "user_id", "read_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(240))
+    body: Mapped[str] = mapped_column(String(2000), default="")
+    severity: Mapped[str] = mapped_column(String(24), default="info")
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    entity_type: Mapped[str] = mapped_column(String(80), default="")
+    entity_id: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AlertRule(Base):
+    """User-defined alert rule. Rules are evaluated from stored/derived data only."""
+
+    __tablename__ = "alert_rules"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    field_id: Mapped[str | None] = mapped_column(ForeignKey("fields.id"), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    rule_type: Mapped[str] = mapped_column(String(60), default="severe_weather")
+    params: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AlertEvent(Base):
+    """Firing alert; dedupe_key prevents duplicate notifications for a rule/window."""
+
+    __tablename__ = "alert_events"
+
+    __table_args__ = (Index("ix_alert_events_rule_created", "rule_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    rule_id: Mapped[str | None] = mapped_column(ForeignKey("alert_rules.id"), nullable=True, index=True)
+    field_id: Mapped[str | None] = mapped_column(ForeignKey("fields.id"), nullable=True, index=True)
+    severity: Mapped[str] = mapped_column(String(24), default="action")
+    title: Mapped[str] = mapped_column(String(240))
+    body: Mapped[str] = mapped_column(String(2000), default="")
+    dedupe_key: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ReportRevision(Base):
+    """Versioned report payload; diffs are computed between revisions."""
+
+    __tablename__ = "report_revisions"
+
+    __table_args__ = (Index("ix_report_revisions_report_version", "report_id", "version"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    report_id: Mapped[str] = mapped_column(ForeignKey("field_reports.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    parent_id: Mapped[str | None] = mapped_column(ForeignKey("report_revisions.id"), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class BackgroundJob(Base):
+
+    __tablename__ = "background_jobs"
+
+    __table_args__ = (Index("ix_background_jobs_user_status_created", "user_id", "status", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    type: Mapped[str] = mapped_column(String(80))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="QUEUED")
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class IdempotencyKey(Base):
+    """Stored response for repeated sync/push requests with the same key."""
+
+    __tablename__ = "idempotency_keys"
+
+    key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True, index=True)
+    request_hash: Mapped[str] = mapped_column(String(128))
+    status_code: Mapped[int] = mapped_column(Integer, default=200)
+    response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class AuthToken(Base):

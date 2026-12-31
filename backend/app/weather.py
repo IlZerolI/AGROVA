@@ -29,6 +29,8 @@ from . import agri
 from .config import settings
 from .models import CropType, WeatherSnapshot
 from .provider_status import record as record_provider_status
+from .provider_status import record_attempt, record_failure, record_retry
+from .request_context import get_request_id
 
 DAILY_FIELDS = [
     "weather_code",
@@ -59,7 +61,15 @@ class WeatherNormalisation:
 
 
 def _get_json(url: str, timeout: float) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AGROVA/2.0"})
+    record_attempt("open-meteo")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "AGROVA/2.0",
+            "X-Request-ID": get_request_id(),
+        },
+    )
     started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -67,6 +77,7 @@ def _get_json(url: str, timeout: float) -> dict[str, Any]:
         record_provider_status("open-meteo", ok=True, latency_ms=(time.monotonic() - started) * 1000)
         return result
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        record_failure("open-meteo", f"Weather provider request failed: {exc}")
         record_provider_status("open-meteo", ok=False,
                                latency_ms=(time.monotonic() - started) * 1000,
                                error=f"Weather provider request failed: {exc}")
@@ -100,6 +111,7 @@ def fetch_raw(latitude: float, longitude: float, days: int, past_days: int = 0,
         return _get_json(url, settings.weather_timeout_seconds)
     except WeatherUnavailable:
         # One transient retry with a short delay.
+        record_retry("open-meteo")
         import time
         time.sleep(1.0)
         return _get_json(url, settings.weather_timeout_seconds)

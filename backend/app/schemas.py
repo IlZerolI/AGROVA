@@ -79,7 +79,7 @@ class TokenOut(BaseModel):
 
 class MfaVerifyIn(BaseModel):
     mfa_token: str = Field(min_length=1, max_length=512)
-    code: str = Field(min_length=6, max_length=8)
+    code: str = Field(min_length=1, max_length=32)
 
 
 class TwoFaEnableIn(BaseModel):
@@ -103,6 +103,10 @@ class AccountActionIn(BaseModel):
 
 
 class TwoFaDisableIn(BaseModel):
+    password: str = Field(min_length=8, max_length=128)
+
+
+class RecoveryCodesIn(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
@@ -338,4 +342,38 @@ class SatelliteLoadIn(SatelliteSearchIn):
 
 class SyncPushIn(BaseModel):
     device_id: str
-    changes: list[SyncChange] = Field(default_factory=list)
+    changes: list[SyncChange]
+    idempotency_key: str | None = None
+
+
+class AlertRuleIn(BaseModel):
+    name: str
+    rule_type: str = "severe_weather"
+    field_id: str | None = None
+    params: dict[str, Any] = {}
+    enabled: bool = True
+
+
+class RecommendationFeedbackIn(BaseModel):
+    action: str  # accepted / rejected / snoozed
+    note: str = ""
+    rule_id: str | None = None
+    run_id: str | None = None
+    field_id: str | None = None
+
+
+class ReportRevisionIn(BaseModel):
+    payload: dict[str, Any]
+
+
+class BackgroundJobIn(BaseModel):
+    type: str
+    payload: dict[str, Any] = {}
+
+
+class FieldCompareIn(BaseModel):
+    field_ids: list[str]
+
+
+class CycleCompareIn(BaseModel):
+    cycle_ids: list[str] = Field(default_factory=list)
