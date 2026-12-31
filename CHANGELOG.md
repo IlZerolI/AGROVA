@@ -13,6 +13,7 @@ All notable changes to AGROVA are documented here. Format follows Keep a Changel
 - Dependency security update: MapLibre GL JS raised to 5.24.1+ to clear the critical DOM sanitizer advisory; `npm audit` reports 0 vulnerabilities.
 - Fixed 2FA setup being called with GET instead of POST, which made the “Start 2FA setup” button show a not-found/error state; added a regression test.
 - Fixed the Docker image build’s `chown` syntax so the image builds and runs as the non-root `agrova` user.
+- Added the runtime `libexpat1` dependency required by the rasterio wheel in the slim image.
 
 ### Verified
 - Backend: 66 passed, 1 skipped (missing optional rasterio branch) in the default environment.

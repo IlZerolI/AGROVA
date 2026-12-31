@@ -17,7 +17,11 @@ COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY backend/app ./app
 COPY --from=frontend /build/frontend/dist ./frontend/dist
-RUN mkdir -p /data && chown -R agrova:agrova /data /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libexpat1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data \
+    && chown -R agrova:agrova /data /app
 USER agrova
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
