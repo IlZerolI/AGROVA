@@ -277,7 +277,7 @@ and backup/restore separately; this deployment's verified path is SQLite.
 cd backend
 python3 -m pytest tests -q          # 66 passed, 1 skipped (conditional missing-rasterio branch)
 cd frontend
-npm test                            # 2/2 Vitest offline-queue tests
+npm test                            # 3/3 Vitest offline-queue/MFA-setup tests
 npm run build                       # tsc --noEmit + vite build
 ```
 

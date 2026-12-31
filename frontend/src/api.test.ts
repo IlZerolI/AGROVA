@@ -49,4 +49,19 @@ describe("offline mutation queue", () => {
     await expect(mutateOrQueue(() => api.farms(), change)).rejects.toMatchObject({ status: 422 });
     expect(pendingChanges()).toHaveLength(0);
   });
+
+  it("starts MFA setup with POST", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      text: async () => JSON.stringify({ enabled: false, secret: "ABCDEFGHIJKLMNOP", uri: "otpauth://test" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await api.mfaSetup();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/auth/2fa/setup",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
 });

@@ -244,7 +244,7 @@ export const api = {
       });
   },
 
-  mfaSetup: () => request<any>("/api/auth/2fa/setup"),
+  mfaSetup: () => request<any>("/api/auth/2fa/setup", { method: "POST" }),
   mfaEnable: (password: string, code: string) =>
     request<any>("/api/auth/2fa/enable", { method: "POST", body: JSON.stringify({ password, code }) }),
   mfaDisable: (password: string) =>
