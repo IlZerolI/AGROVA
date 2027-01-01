@@ -1,4 +1,4 @@
-# AGROVA 2.0 — Real-World Agricultural Intelligence
+# AGROVA 2.0 - Real-World Agricultural Intelligence
 
 AGROVA is a local-first precision agriculture platform for small/mid-sized farms.
 This workspace contains the verified **AGROVA 2.0** implementation: real Sentinel-2
@@ -88,7 +88,7 @@ Environment variables (see `backend/app/config.py`):
 
 ## What was implemented (phases 1–8)
 
-### Phase 1 — Real satellite imagery
+### Phase 1 - Real satellite imagery
 - Earth Search STAC search (`sentinel-2-c1-l2a`) by field bounding box, date range and
   scene-level cloud-cover filter.
 - Field-window processing with `rasterio`: windowed COG reads, reprojection to the
@@ -100,7 +100,7 @@ Environment variables (see `backend/app/config.py`):
 - No automatic downloads, no fabricated imagery. Provider failures return explicit
   `satellite_provider_unavailable` / `rasterio_unavailable` / `no_valid_pixels` states.
 
-### Phase 2 — Weather intelligence
+### Phase 2 - Weather intelligence
 - Open-Meteo current + forecast (`forecast_days`) and `past_days` archive
   (`/api/fields/{id}/weather/history`, up to 92 days).
 - Daily temperature, humidity, precipitation/rain/snow, wind mean/max/gust, shortwave,
@@ -110,7 +110,7 @@ Environment variables (see `backend/app/config.py`):
 - Weather history table with upsert by `(field_id, date, provider)`, cached/stale fallback
   when the provider is unavailable, and a UI chart + recent-day table.
 
-### Phase 3 — Advanced field analytics
+### Phase 3 - Advanced field analytics
 - Vegetation trends (NDVI/NDWI) with OLS slope per day, change, R², direction and
   confidence/low-sample labels.
 - Moisture summary from precipitation/ET0/effective precipitation, optional NDWI mean
@@ -119,18 +119,18 @@ Environment variables (see `backend/app/config.py`):
 - `/api/fields/{id}/analytics`, report generation, stored `FieldReport` snapshots,
   JSON/CSV export, and a UI Analytics tab with weather history.
 
-### Phase 4 — Agricultural intelligence
+### Phase 4 - Agricultural intelligence
 - Recommendation runs persist rules + inputs + data status (`RecommendationRun`).
 - Compare two runs: added/removed/changed rules by `rule_id` (severity/confidence/title).
 - Existing rules expose inputs, confidence basis, limitations, suggested verification and
   data status; no dosing, diagnosis or guaranteed yield.
 
-### Phase 5 — Data management
+### Phase 5 - Data management
 - Satellite/weather caching, historical weather storage, provenance columns, migration
   runner, backup/restore CLI, sync push/pull with conflicts, offline mutation queue.
 - Reports and recommendation runs are snapshots; exports include provenance/limits.
 
-### Phase 6 — Interface
+### Phase 6 - Interface
 - React + MapLibre field map with NDVI/EVI/etc. image overlays from real scenes, layer
   controls (overlay clear), date/cloud search, load/process, compare, analytics,
   weather-history chart, report generation/export, recommendation history/compare.
@@ -138,7 +138,7 @@ Environment variables (see `backend/app/config.py`):
   challenges, forgot-password/reset links, and email-verification links via the SPA
   fallback (`/reset-password`, `/verify-email`).
 
-### Phase 7 — Production readiness
+### Phase 7 - Production readiness
 - Additive idempotent migrations with `schema_version` (v5), including auth tables,
   per-user MFA/reset fields and a revoked-token table for logout/logout-all.
 - Backup/restore with safety copies, SHA-256 manifests, integrity/count verification,
@@ -154,7 +154,7 @@ Environment variables (see `backend/app/config.py`):
 - Input validation via Pydantic, bounded uploads/request bodies, hardened `/health` and
   `/ready`, DB connection timeout, and a backend-only static build.
 
-### Phase 8 — Testing
+### Phase 8 - Testing
 - 66 passed, 1 skipped in the default environment (the skip is a missing optional
   rasterio branch; `rasterio` is installed here, and the missing-dependency 503 branch
   is covered directly). The full suite takes about 16–17 s.
@@ -316,4 +316,4 @@ The exact numbers depend on the cached/provider data.
   provider archive/processing baseline can change, so scene metadata is stored with each load.
 
 ## License
-MIT — see [LICENSE](LICENSE). Contributions are accepted under the same license.
+MIT - see [LICENSE](LICENSE). Contributions are accepted under the same license.
